@@ -1056,6 +1056,107 @@
     if (modo !== "sistema" && modo !== "local") ordem.sort();
     return ordem.map(function (c) { return mapa[c]; });
   }
+
+  // ---------- relatório de obra (E5): registros por visita e por ambiente, e geração do Word no navegador
+  var ORD = ["", "Primeiro", "Segundo", "Terceiro", "Quarto", "Quinto", "Sexto", "Sétimo", "Oitavo", "Nono", "Décimo"];
+  function rankLocal(k) {
+    if (/fachada/.test(k)) return 0; if (/terreo/.test(k)) return 1;
+    var m = k.match(/^(\d+)o? ?pav/); if (m) return 1 + (+m[1]);
+    if (/cobertura/.test(k)) return 90; return k ? 50 : 99;
+  }
+  function tituloLocal(local) {
+    var k = chaveLocal(local), m = k.match(/^(\d+)o? ?pav/);
+    if (/fachada/.test(k)) return "Fachada"; if (/terreo/.test(k)) return "Térreo"; if (/cobertura/.test(k)) return "Cobertura";
+    if (m && ORD[+m[1]]) return ORD[+m[1]] + " Pavimento";
+    var t = (local || "").trim(); return t ? t.charAt(0).toUpperCase() + t.slice(1) : "Sem pavimento indicado";
+  }
+  function nomeMes(d, cap) { var m = MESES[parseDia(d).getMonth()]; return cap ? m.charAt(0).toUpperCase() + m.slice(1) : m; }
+  function rotuloVisita(d1, d2, cap) {   // "Registro do Dia 9 de Setembro", "... 9 a 10 de Setembro", "... 31 de Julho a 2 de Agosto"
+    var a = parseDia(d1), b = parseDia(d2), ini = cap ? "Registro do Dia " : "Registro do dia ", fim = cap ? "" : " de " + a.getFullYear();
+    if (d1 === d2) return ini + a.getDate() + " de " + nomeMes(d1, cap) + fim;
+    if (a.getMonth() === b.getMonth()) return ini + a.getDate() + " a " + b.getDate() + " de " + nomeMes(d1, cap) + fim;
+    return ini + a.getDate() + " de " + nomeMes(d1, cap) + " a " + b.getDate() + " de " + nomeMes(d2, cap) + fim;
+  }
+  // visitas do período (uma por semana com fotos), cada uma com seus ambientes na ordem da obra
+  function visitasObra(de, ate) {
+    var itens = itensDoPeriodo(de, ate), sem = {};
+    itens.forEach(function (i) { (sem[i.semana] = sem[i.semana] || []).push(i); });
+    return Object.keys(sem).sort().map(function (seg) {
+      var dias = sem[seg].map(function (i) { return i.dia; }).sort(), locais = {}, ordem = [];
+      sem[seg].forEach(function (i) {
+        var k = chaveLocal(i.local);
+        if (!locais[k]) { locais[k] = { chave: "obra:" + seg + "|" + k, local: i.local || "", titulo: tituloLocal(i.local), rank: rankLocal(k), fotos: [], itens: [] }; ordem.push(k); }
+        if (i.foto_path) locais[k].fotos.push(i);
+        if (!i.herdada || (i.diagnostico || "").trim() || (i.orientacao || "").trim())
+          locais[k].itens.push({ dia: i.dia, sistema: i.sistema || "", local: i.local || "", legenda: i.herdada ? "" : (i.legenda || ""), diagnostico: i.diagnostico || "", orientacao: i.orientacao || "" });
+      });
+      var grupos = ordem.map(function (k) { return locais[k]; }).sort(function (a, b) { return a.rank - b.rank; });
+      return { semana: seg, dia_ini: dias[0], dia_fim: dias[dias.length - 1], toc: rotuloVisita(dias[0], dias[dias.length - 1], true),
+        subtitulo: rotuloVisita(dias[0], dias[dias.length - 1], false), grupos: grupos };
+    });
+  }
+  function gruposObraTexto(de, ate) {   // um grupo de texto por visita e ambiente
+    var lista = [];
+    visitasObra(de, ate).forEach(function (v) {
+      v.grupos.forEach(function (g) { lista.push({ chave: g.chave, titulo: g.titulo, visita: v.toc, itens: g.itens }); });
+    });
+    return lista;
+  }
+  function carregarScript(src) {
+    return new Promise(function (ok, erro) {
+      if (document.querySelector('script[data-l="' + src + '"]')) return ok();
+      var sc = document.createElement("script"); sc.src = src; sc.dataset.l = src; sc.onload = ok;
+      sc.onerror = function () { erro(new Error("Não foi possível carregar " + src + ". Confira se os arquivos novos foram enviados ao GitHub.")); };
+      document.head.appendChild(sc);
+    });
+  }
+  async function gerarWordE5() {
+    var R = S.rel, obra = obraAtual(), f = obra.ficha || {};
+    if (!S.online) { R.aviso = "Gerar o Word precisa de internet."; render(); return; }
+    var ch = R.conteudo.chuva;
+    if (!ch || !ch.dias || !Object.keys(ch.dias).length) { R.aviso = "Falta a chuva do mês. Toque em \"Buscar chuva do mês\" antes de gerar o Word."; render(); return; }
+    var visitas = visitasObra(R.de, R.ate);
+    if (!visitas.length) { R.aviso = "Não há fotos no período."; render(); return; }
+    var pend = 0, semTexto = 0;
+    visitas.forEach(function (v) {
+      v.grupos.forEach(function (g) {
+        var s = R.conteudo.secoes.find(function (x) { return x.chave === g.chave; });
+        if (!s || !(s.texto || "").trim()) semTexto++; else pend += pendentes(s.texto);
+      });
+    });
+    if (semTexto) { R.aviso = semTexto + " ambiente(s) sem texto. Toque em \"Gerar rascunho de novo (IA)\" para redigir e revise antes de gerar o Word."; render(); return; }
+    if (pend) { R.aviso = "Ainda há " + pend + " trecho(s) \"[A CONFIRMAR]\" nos textos. Corrija, salve e gere de novo."; render(); return; }
+    try {
+      S.exportando = "Preparando..."; render();
+      await carregarScript("vendor/docx.js"); await carregarScript("e5docx.js");
+      var caminhos = [], idx = {};
+      visitas.forEach(function (v) { v.grupos.forEach(function (g) { g.fotos.forEach(function (i) { if (idx[i.foto_path] === undefined) { idx[i.foto_path] = caminhos.length; caminhos.push(i.foto_path); } }); }); });
+      var figsCam = [f.fig1_path, f.fig2_path].filter(Boolean), todos = caminhos.concat(figsCam), urls = [];
+      for (var k = 0; k < todos.length; k += 100) {
+        var su = await S.sb.storage.from("fotos").createSignedUrls(todos.slice(k, k + 100), 3600);
+        if (su.error) throw new Error(msgErro(su.error));
+        su.data.forEach(function (x) { urls.push(x.signedUrl); });
+      }
+      var cfg = {
+        obra: { nome_exibicao: obra.nome_exibicao, cidade_assinatura: obra.cidade_assinatura, ficha: f },
+        mesRotulo: nomeMes(R.de, true) + " de " + parseDia(R.de).getFullYear(),
+        dataAssinatura: (function () { var d = parseDia(visitas[visitas.length - 1].dia_fim); return d.getDate() + " de " + MESES[d.getMonth()] + " de " + d.getFullYear(); })(),
+        chuva: ch, figs: urls.slice(caminhos.length), base: "assets/e5/",
+        blocos: visitas.map(function (v) {
+          return { toc: v.toc, subtitulo: v.subtitulo, grupos: v.grupos.map(function (g) {
+            var s = R.conteudo.secoes.find(function (x) { return x.chave === g.chave; });
+            return { titulo: (s.titulo || g.titulo), texto: s.texto, fotos: g.fotos.map(function (i) { return urls[idx[i.foto_path]]; }) };
+          }) };
+        })
+      };
+      var ultimo = 0;
+      var blob = await window.E5Docx.gerar(cfg, function (m) { var agora = Date.now(); if (agora - ultimo > 700) { ultimo = agora; S.exportando = m; render(); } });
+      baixar(blob, "Relatorio_Obra_" + slug(obra.nome_no_texto || obra.nome_exibicao).replace(/-/g, "_") + "_" + nomeMes(R.de, false).toUpperCase() + "_" + parseDia(R.de).getFullYear() + ".docx");
+      S.exportando = "";
+      R.aviso = "Word gerado e baixado. Ao abrir no Word, responda Sim para atualizar os campos (números do sumário). Instale a fonte Montserrat no computador, se ainda não estiver.";
+      render();
+    } catch (e) { S.exportando = ""; R.aviso = "Não foi possível gerar o Word: " + msgErro(e); render(); }
+  }
   async function chamarIA(tarefa, dados) {
     var r = await S.sb.functions.invoke("gerar-texto", { body: Object.assign({ tarefa: tarefa }, dados) });
     if (r.error) {
@@ -1083,7 +1184,7 @@
     var R = S.rel, obra = obraAtual(), f = (obra && obra.ficha) || {};
     var lat = parseFloat(String(f.lat || "").replace(",", ".")), lon = parseFloat(String(f.lon || "").replace(",", "."));
     if (isNaN(lat) || isNaN(lon)) { R.aviso = "Informe latitude e longitude da obra em Clientes e obras para buscar a chuva."; render(); return; }
-    var p = R.ate.split("-"), ano = +p[0], mes = +p[1], ultimo = new Date(ano, mes, 0).getDate();
+    var p = (R.de || R.ate).split("-"), ano = +p[0], mes = +p[1], ultimo = new Date(ano, mes, 0).getDate();   // mês da primeira visita (a última visita pode cair no mês seguinte)
     var ini = ano + "-" + pad(mes) + "-01", fim = ano + "-" + pad(mes) + "-" + pad(ultimo), ontem = diaDe(new Date(Date.now() - 86400000));
     if (fim > ontem) fim = ontem;
     if (fim < ini) { R.aviso = "O mês do relatório ainda não tem dias fechados."; render(); return; }
@@ -1151,7 +1252,7 @@
   async function gerarRascunho() {
     var R = S.rel, modelo = modeloDe(R.modelo_id), obra = obraAtual();
     if (!modelo) { R.aviso = "Escolha ou crie o tipo de vistoria antes."; render(); return; }
-    var pags = paginasDoPeriodo(R.de, R.ate), grupos = gruposDoPeriodo(modelo, R.de, R.ate);
+    var pags = paginasDoPeriodo(R.de, R.ate), grupos = modelo.layout === "obra" ? gruposObraTexto(R.de, R.ate) : gruposDoPeriodo(modelo, R.de, R.ate);
     if (!pags.length) { R.aviso = "Não há fotos enviadas, marcadas para o relatório, nesse período."; render(); return; }
     try {
       var resumos = {}, base = pags.map(function (p) {
@@ -1162,6 +1263,10 @@
         var a = await chamarIA("resumos", { paginas: base.slice(k, k + 10) });
         a.resultado.resumos.forEach(function (x) { resumos[x.chave] = x.resumo; });
         somarUso(R, a.uso);
+      }
+      if (modelo.layout === "obra") {   // relatório de obra: busca a chuva do mês sozinha, se ainda não estiver carregada
+        var mesRef = (R.de || R.ate).slice(0, 7);
+        if (!R.conteudo.chuva || R.conteudo.chuva.mes !== mesRef) { await buscarChuva(); R.ocupado = ""; }
       }
       var cli = obra.cliente || "";
       var res = { secoes: [], pendencias: [] };
@@ -1185,7 +1290,7 @@
         resumos: resumos,
         secoes: grupos.map(function (g) {
           var s = res.secoes.find(function (x) { return x.chave === g.chave; });
-          return { chave: g.chave, titulo: g.titulo, texto: s && s.texto ? s.texto : "[A CONFIRMAR]",
+          return { chave: g.chave, titulo: g.titulo, visita: g.visita || "", texto: s && s.texto ? s.texto : "[A CONFIRMAR]",
             orientacoes: (R.usar_item4 && modelo.id !== "fiscalizacao" && modelo.layout !== "obra") ? orientacoesDoGrupo(s, g, avisos) : "" };
         }),
         pendencias: (res.pendencias || []).concat(avisos)
@@ -1339,7 +1444,7 @@
         h("p", { class: "mut" }, "A abertura do item 3 é um texto padrão. Os títulos abaixo podem ser editados.")];
       R.conteudo.secoes.forEach(function (s, i) {
         var n = pendentes(s.texto);
-        c3.push(h("div", { class: "campo" }, h("label", {}, "3." + (i + 1) + (n ? " (" + n + " a confirmar)" : "")),
+        c3.push(h("div", { class: "campo" }, h("label", {}, (s.visita ? s.visita + " · " : "3." + (i + 1)) + (n ? " (" + n + " a confirmar)" : "")),
           h("input", { type: "text", value: s.titulo || "", "aria-label": "Título do subitem", oninput: function (e) { s.titulo = e.target.value; } }),
           h("textarea", { rows: 6, value: s.texto || "", oninput: function (e) { s.texto = e.target.value; } })));
       });
@@ -1363,6 +1468,9 @@
         h("button", { class: "bt sec", style: "margin-top:8px", disabled: !!S.exportando || !S.online,
           onclick: function () { exportar(R.de, R.ate, { status: R.status, modelo_id: R.modelo_id, tema: R.tema, periodo_ini: R.de, periodo_fim: R.ate, usar_item4: !!R.usar_item4 && R.modelo_id !== "fiscalizacao" && !ehObraModelo(R.modelo_id), conteudo: R.conteudo }); } },
           S.exportando || "Baixar pacote com este relatório (.zip)"),
+        (modelo && modelo.layout === "obra") ? h("div", {},
+          h("button", { class: "bt", style: "margin-top:8px", disabled: !!S.exportando || !S.online || R.status !== "aprovado", onclick: gerarWordE5 }, S.exportando || "Gerar relatório Word (E5)"),
+          h("p", { class: "mut" }, R.status !== "aprovado" ? "Aprove o relatório para liberar o botão do Word." : "Monta o relatório no layout aprovado e baixa o .docx. O PDF é feito depois da revisão.")) : null,
         h("p", { class: "mut" }, "O pacote leva as fotos, as legendas, os textos desta tela e o cadastro da obra, para gerar o .docx.")));
     }
     return h("main", {}, partes);
@@ -1473,7 +1581,20 @@
           S.logos[c.logo_path] ? h("img", { class: "logo-c", src: S.logos[c.logo_path], alt: "" }) : h("div", { class: "logo-c ini" }, c.razao_social.slice(0, 1)),
           h("div", {}, h("strong", {}, c.razao_social), clienteInativo(c) ? h("span", { class: "tag pen", style: "margin-left:6px" }, "Inativo") : null, h("div", { class: "mut" }, [c.documento, c.contato_nome].filter(Boolean).join(" | ")),
             h("div", { class: "mut" }, obras.length + (obras.length === 1 ? " obra" : " obras") + (obras.length ? ": " + obras.map(function (o) { return o.nome_exibicao; }).join(", ") : ""))));
-      }) : h("p", { class: "mut" }, "Nenhum cliente cadastrado."));
+      }) : h("p", { class: "mut" }, "Nenhum cliente cadastrado."),
+      obrasSemCliente());
+  }
+  // obras sem cliente vinculado (ou com cliente que não existe mais): não aparecem em nenhum cliente, então ficam aqui
+  function obrasSemCliente() {
+    var orfas = S.obras.filter(function (o) { return !o.cliente_id || !S.clientes.some(function (c) { return c.id === o.cliente_id; }); });
+    if (!orfas.length) return null;
+    return h("div", { class: "cartao", style: "margin-top:16px" },
+      h("h2", {}, "Obras sem cliente vinculado"),
+      h("p", { class: "mut" }, "Abra a obra para vincular a um cliente ou, se for cadastro de teste, excluir (só admin, e só depois de apagar as fotos)."),
+      orfas.map(function (o) {
+        return h("div", { class: "cli", onclick: function () { S.clienteSel = null; S.obraSel = o.id; S.msg = ""; render(); window.scrollTo(0, 0); } },
+          h("div", {}, h("strong", {}, o.nome_exibicao), h("div", { class: "mut" }, [o.cliente, o.ativa === false ? "inativa" : ""].filter(Boolean).join(" | "))));
+      }));
   }
 
   function telaCliente() {
@@ -1670,7 +1791,7 @@
       if (S.temTipo && !reg.tipo_vistoria) reg.tipo_vistoria = "fiscalizacao";
       if (!reg.nome_exibicao || !reg.nome_no_texto || !reg.titulo_relatorio || !reg.localizacao) { S.msg = "Preencha os campos obrigatórios (*)."; render(); return; }
       reg.numero_contrato = reg.numero_contrato || null; reg.escopo = reg.escopo || null; reg.periodicidade = reg.periodicidade || null;
-      reg.ativa = ativa.checked; reg.cliente_id = cli.id; reg.cliente = (cli.razao_social || "").toUpperCase();
+      reg.ativa = ativa.checked; if (cli.id) { reg.cliente_id = cli.id; reg.cliente = (cli.razao_social || "").toUpperCase(); }
       reg.cidade_assinatura = reg.cidade_assinatura || "";
       try {
         var id = o.id;
